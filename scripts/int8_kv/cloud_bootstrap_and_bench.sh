@@ -29,9 +29,12 @@ cd "${REPO_ROOT}"
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export PATH="${CUDA_HOME}/bin:${HOME}/.local/bin:${PATH}"
 export LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH:-}"
+export CPATH="${CUDA_HOME}/include:${CPATH:-}"
+export TRITON_PTXAS_PATH="${TRITON_PTXAS_PATH:-${CUDA_HOME}/bin/ptxas}"
 export INFINI_ROOT="${INFINI_ROOT:-${HOME}/.infini}"
 export INFINILM_CXX11_ABI="${INFINILM_CXX11_ABI:-1}"
 export XMAKE_ROOT=y
+export PIP_BREAK_SYSTEM_PACKAGES=1
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
@@ -73,6 +76,7 @@ command -v cmake >/dev/null 2>&1 || MISSING_APT+=(cmake)
 command -v ninja >/dev/null 2>&1 || MISSING_APT+=(ninja-build)
 command -v patch >/dev/null 2>&1 || MISSING_APT+=(patch)
 command -v curl  >/dev/null 2>&1 || MISSING_APT+=(curl)
+[[ -f /usr/include/x86_64-linux-gnu/openmpi/mpi.h || -f /usr/include/mpi/mpi.h ]] || MISSING_APT+=(libopenmpi-dev)
 if [[ ${#MISSING_APT[@]} -gt 0 ]]; then
   apt-get update -y && apt-get install -y "${MISSING_APT[@]}"
 fi
@@ -94,10 +98,24 @@ echo "PYBIND11_INCLUDE=${PYBIND11_INCLUDE}"
 echo "PYTHON_INCLUDE_DIR=${PYTHON_INCLUDE_DIR}"
 
 # ------------------------------------------------------------------------------
-# Step 1: Build & Install InfiniRT
+# Step 1: Build & Install InfiniRT (with CUDA 13.4 overloaded MemcpyAsync fix)
 # ------------------------------------------------------------------------------
 echo ""
 echo "[Step 1/6] Building & installing InfiniRT..."
+"${PYTHON_BIN}" - << 'PYEOF'
+p = "third_party/InfiniCore/submodules/InfiniRT/src/native/cuda/nvidia/runtime_.h"
+s = open(p).read()
+changed = False
+for name, fn in [("MemcpyAsync", "cudaMemcpyAsync"), ("Memcpy", "cudaMemcpy"), ("Memset", "cudaMemset")]:
+    old = f"static constexpr auto {name} = {fn};"
+    new = f"static constexpr auto {name} = [](auto&&... args) {{ return {fn}(std::forward<decltype(args)>(args)...); }};"
+    if old in s:
+        s = s.replace(old, new, 1)
+        changed = True
+if changed:
+    open(p, "w").write(s)
+    print("Patched InfiniRT runtime_.h for CUDA 13.4+ overload compatibility.")
+PYEOF
 cmake -S third_party/InfiniCore/submodules/InfiniRT \
       -B build/infinirt \
       -G Ninja \
@@ -187,6 +205,13 @@ from modelscope.hub.snapshot_download import snapshot_download
 snapshot_download("Qwen/Qwen2.5-7B-Instruct", local_dir="${MODEL_DIR}")
 print("Model downloaded to ${MODEL_DIR}")
 PYEOF
+fi
+
+# Ensure OpenMPI C/C++ symbol resolution when container ships alternate libmpi
+if ! "${PYTHON_BIN}" -c "import infinilm" 2>/dev/null; then
+  if [[ -f /lib/x86_64-linux-gnu/libmpi.so.40 ]]; then
+    export LD_PRELOAD="/lib/x86_64-linux-gnu/libmpi.so.40${LD_PRELOAD:+:${LD_PRELOAD}}"
+  fi
 fi
 
 # ------------------------------------------------------------------------------
