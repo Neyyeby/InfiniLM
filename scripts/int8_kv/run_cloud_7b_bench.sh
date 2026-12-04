@@ -62,7 +62,10 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | 
 if [[ "${SKIP_BUILD}" != "1" ]]; then
   echo ""
   echo "[Step 1/5] Building InfiniOps (sm_${GPU_ARCH}, FlashInference=ON, -j ${BUILD_JOBS})..."
-  OPS_JSON="${REPO_ROOT}/build/ops_nvidia_local.json"
+  OPS_JSON="${OPS_JSON:-${REPO_ROOT}/build/ops_nvidia_local.json}"
+  if [[ ! -f "${OPS_JSON}" && -f "${REPO_ROOT}/scripts/int8_kv/ops_nvidia_cloud.json" ]]; then
+    OPS_JSON="${REPO_ROOT}/scripts/int8_kv/ops_nvidia_cloud.json"
+  fi
   if [[ ! -f "${OPS_JSON}" ]]; then
     echo "ERROR: ${OPS_JSON} not found. Generate it from InfiniOps nvidia ops.json with flash_attn_*=[0] and reshape_and_cache_int8/paged_decode_attn_int8=all."
     exit 1
