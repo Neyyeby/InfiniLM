@@ -346,6 +346,7 @@ def run_perf_point(
     block_size: int,
     cache_type: str = "paged",
     warmup_decode: int = 8,
+    sequential_prefill: bool = False,
 ) -> dict[str, Any]:
     """Measure isolated TTFT (Prefill) and steady-state TPOT (Decode) using direct InferEngine."""
     total_len = prompt_len + warmup_decode + decode_steps + 2
@@ -367,11 +368,12 @@ def run_perf_point(
     used_vram_mib, total_vram_mib = cuda_mem_info_mib()
 
     if cache_type == "static":
-        # Static baseline (batch=1 or batch<=capacity)
+        # Static baseline (rectangular [B, S] metadata)
         ids = np.full((batch_size, prompt_len), 100, dtype=np.int64)
         pos = np.tile(np.arange(prompt_len, dtype=np.int64), (batch_size, 1))
         past = np.zeros((batch_size,), dtype=np.int32)
         tot = np.full((batch_size,), prompt_len, dtype=np.int32)
+        prefill_offsets = np.arange(0, (batch_size + 1) * prompt_len, prompt_len, dtype=np.int32)
 
         # Warmup prefill
         _ = engine_forward_raw(
@@ -380,6 +382,8 @@ def run_perf_point(
             position_ids=make_i64_tensor(pos),
             past_kv_lengths=make_i32_tensor(past),
             total_kv_lengths=make_i32_tensor(tot),
+            input_offsets=make_i32_tensor(prefill_offsets),
+            cu_seqlens=make_i32_tensor(prefill_offsets),
             top_k=1,
         )
         cuda_sync()
@@ -390,12 +394,15 @@ def run_perf_point(
             position_ids=make_i64_tensor(pos),
             past_kv_lengths=make_i32_tensor(past),
             total_kv_lengths=make_i32_tensor(tot),
+            input_offsets=make_i32_tensor(prefill_offsets),
+            cu_seqlens=make_i32_tensor(prefill_offsets),
             top_k=1,
         )
         cuda_sync()
         ttft_ms = (time.perf_counter() - t0) * 1000.0
 
         dec_ids = make_i64_tensor(np.full((batch_size, 1), 101, dtype=np.int64))
+        dec_offsets = make_i32_tensor(np.arange(batch_size + 1, dtype=np.int32))
         graph_mode = "eager"
         for s in range(warmup_decode):
             cur_p = prompt_len + s
@@ -405,6 +412,8 @@ def run_perf_point(
                 position_ids=make_i64_tensor(np.full((batch_size, 1), cur_p, dtype=np.int64)),
                 past_kv_lengths=make_i32_tensor(np.full((batch_size,), cur_p, dtype=np.int32)),
                 total_kv_lengths=make_i32_tensor(np.full((batch_size,), cur_p + 1, dtype=np.int32)),
+                input_offsets=dec_offsets,
+                cu_seqlens=make_i32_tensor(np.arange(batch_size + 1, dtype=np.int32) * (cur_p + 1)),
                 top_k=1,
             )
             graph_mode = out.execution_report["mode"]
@@ -418,6 +427,8 @@ def run_perf_point(
                 position_ids=make_i64_tensor(np.full((batch_size, 1), cur_p, dtype=np.int64)),
                 past_kv_lengths=make_i32_tensor(np.full((batch_size,), cur_p, dtype=np.int32)),
                 total_kv_lengths=make_i32_tensor(np.full((batch_size,), cur_p + 1, dtype=np.int32)),
+                input_offsets=dec_offsets,
+                cu_seqlens=make_i32_tensor(np.arange(batch_size + 1, dtype=np.int32) * (cur_p + 1)),
                 top_k=1,
             )
             graph_mode = out.execution_report["mode"]
@@ -426,40 +437,68 @@ def run_perf_point(
     else:
         # Paged / FlashAttention path
         bt_all = np.arange(batch_size * blocks_per_seq, dtype=np.int32).reshape(batch_size, blocks_per_seq)
-        # Prefill inputs (packed [1, B * prompt_len])
-        prefill_ids = np.full((1, batch_size * prompt_len), 100, dtype=np.int64)
-        prefill_pos = np.tile(np.arange(prompt_len, dtype=np.int64), batch_size)
-        prefill_offsets = np.arange(0, (batch_size + 1) * prompt_len, prompt_len, dtype=np.int32)
-        prefill_past = np.zeros((batch_size,), dtype=np.int32)
-        prefill_tot = np.full((batch_size,), prompt_len, dtype=np.int32)
         prefill_nb = (prompt_len + block_size - 1) // block_size
-        prefill_bt = bt_all[:, :prefill_nb].copy()
-        prefill_slots = np.empty((batch_size * prompt_len,), dtype=np.int64)
-        for b in range(batch_size):
-            for t in range(prompt_len):
-                prefill_slots[b * prompt_len + t] = (
-                    int(bt_all[b, t // block_size]) * block_size + (t % block_size)
-                )
 
-        # Warmup prefill + timed prefill
-        for run_i in range(2):
-            cuda_sync()
-            t0 = time.perf_counter()
-            _ = engine_forward_raw(
-                engine,
-                input_ids=make_i64_tensor(prefill_ids),
-                position_ids=make_i64_tensor(prefill_pos),
-                past_kv_lengths=make_i32_tensor(prefill_past),
-                total_kv_lengths=make_i32_tensor(prefill_tot),
-                input_offsets=make_i32_tensor(prefill_offsets),
-                cu_seqlens=make_i32_tensor(prefill_offsets),
-                block_tables=make_i32_tensor(prefill_bt),
-                slot_mapping=make_i64_tensor(prefill_slots),
-                top_k=1,
-            )
-            cuda_sync()
-            if run_i == 1:
-                ttft_ms = (time.perf_counter() - t0) * 1000.0
+        if sequential_prefill and batch_size > 1:
+            # Continuous-batching arrival: prefill each request sequentially so
+            # peak activation memory does not mask the KV Cache VRAM capacity gain.
+            ttft_samples = []
+            for b in range(batch_size):
+                slots_b = np.array(
+                    [int(bt_all[b, t // block_size]) * block_size + (t % block_size) for t in range(prompt_len)],
+                    dtype=np.int64,
+                )
+                cuda_sync()
+                t0 = time.perf_counter()
+                _ = engine_forward_raw(
+                    engine,
+                    input_ids=make_i64_tensor(np.full((1, prompt_len), 100, dtype=np.int64)),
+                    position_ids=make_i64_tensor(np.arange(prompt_len, dtype=np.int64)),
+                    past_kv_lengths=make_i32_tensor(np.array([0], dtype=np.int32)),
+                    total_kv_lengths=make_i32_tensor(np.array([prompt_len], dtype=np.int32)),
+                    input_offsets=make_i32_tensor(np.array([0, prompt_len], dtype=np.int32)),
+                    cu_seqlens=make_i32_tensor(np.array([0, prompt_len], dtype=np.int32)),
+                    block_tables=make_i32_tensor(bt_all[b : b + 1, :prefill_nb].copy()),
+                    slot_mapping=make_i64_tensor(slots_b),
+                    top_k=1,
+                )
+                cuda_sync()
+                ttft_samples.append((time.perf_counter() - t0) * 1000.0)
+            ttft_ms = float(np.median(ttft_samples))
+        else:
+            # Packed [1, B * prompt_len] batch prefill
+            prefill_ids = np.full((1, batch_size * prompt_len), 100, dtype=np.int64)
+            prefill_pos = np.tile(np.arange(prompt_len, dtype=np.int64), batch_size)
+            prefill_offsets = np.arange(0, (batch_size + 1) * prompt_len, prompt_len, dtype=np.int32)
+            prefill_past = np.zeros((batch_size,), dtype=np.int32)
+            prefill_tot = np.full((batch_size,), prompt_len, dtype=np.int32)
+            prefill_bt = bt_all[:, :prefill_nb].copy()
+            prefill_slots = np.empty((batch_size * prompt_len,), dtype=np.int64)
+            for b in range(batch_size):
+                for t in range(prompt_len):
+                    prefill_slots[b * prompt_len + t] = (
+                        int(bt_all[b, t // block_size]) * block_size + (t % block_size)
+                    )
+
+            # Warmup prefill + timed prefill
+            for run_i in range(2):
+                cuda_sync()
+                t0 = time.perf_counter()
+                _ = engine_forward_raw(
+                    engine,
+                    input_ids=make_i64_tensor(prefill_ids),
+                    position_ids=make_i64_tensor(prefill_pos),
+                    past_kv_lengths=make_i32_tensor(prefill_past),
+                    total_kv_lengths=make_i32_tensor(prefill_tot),
+                    input_offsets=make_i32_tensor(prefill_offsets),
+                    cu_seqlens=make_i32_tensor(prefill_offsets),
+                    block_tables=make_i32_tensor(prefill_bt),
+                    slot_mapping=make_i64_tensor(prefill_slots),
+                    top_k=1,
+                )
+                cuda_sync()
+                if run_i == 1:
+                    ttft_ms = (time.perf_counter() - t0) * 1000.0
 
         # Decode setup
         dec_ids = make_i64_tensor(np.full((1, batch_size), 101, dtype=np.int64))
@@ -532,6 +571,11 @@ def main():
     parser.add_argument("--compare-accuracy", action="store_true", help="Run BF16 vs INT8_ONLINE accuracy/memory/graph validation")
     parser.add_argument("--bench", action="store_true", help="Run BF16 vs INT8_ONLINE latency/throughput sweep")
     parser.add_argument("--include-static", action="store_true", help="Also benchmark Static Baseline 0")
+    parser.add_argument(
+        "--sequential-prefill",
+        action="store_true",
+        help="Prefill requests one-by-one (continuous-batching arrival) to isolate high-batch Decode KV capacity",
+    )
     parser.add_argument("--prompt-lens", type=str, default="512,1024,2048", help="Comma-separated prompt lengths")
     parser.add_argument("--batch-sizes", type=str, default="1,4", help="Comma-separated batch sizes")
     parser.add_argument("--decode-steps", type=int, default=64)
@@ -659,7 +703,7 @@ def main():
         sweep_rows = []
         for B in batch_sizes:
             for S in prompt_lens:
-                if args.include_static and B == 1:
+                if args.include_static:
                     try:
                         st = run_perf_point(
                             args.model, "default", None, False, B, S, args.decode_steps,
@@ -678,7 +722,8 @@ def main():
                 bf_row = None
                 try:
                     bf_row = run_perf_point(
-                        args.model, args.attn, None, True, B, S, args.decode_steps, args.block_size
+                        args.model, args.attn, None, True, B, S, args.decode_steps, args.block_size,
+                        sequential_prefill=args.sequential_prefill,
                     )
                     bf_row["mode"] = "bf16_flash_graph"
                     sweep_rows.append(bf_row)
@@ -692,7 +737,8 @@ def main():
 
                 try:
                     i8_row = run_perf_point(
-                        args.model, args.attn, "int8_online", True, B, S, args.decode_steps, args.block_size
+                        args.model, args.attn, "int8_online", True, B, S, args.decode_steps, args.block_size,
+                        sequential_prefill=args.sequential_prefill,
                     )
                     i8_row["mode"] = "int8_online_graph"
                     sweep_rows.append(i8_row)
