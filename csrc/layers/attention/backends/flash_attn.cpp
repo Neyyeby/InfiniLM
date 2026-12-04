@@ -9,7 +9,9 @@
 #include "runtime/runtime.hpp"
 #include <algorithm>
 #include <base/flash_attn_varlen_func.h>
+#include <base/paged_decode_attn_int8.h>
 #include <base/reshape_and_cache_flash.h>
+#include <base/reshape_and_cache_int8.h>
 #include <limits>
 
 namespace infinilm::layers::attention::backends {
@@ -18,13 +20,15 @@ FlashAttentionImpl::FlashAttentionImpl(size_t num_heads,
                                        size_t head_size,
                                        float scale,
                                        size_t num_kv_heads,
-                                       size_t layer_idx)
+                                       size_t layer_idx,
+                                       infinilm::quantization::KVQuantAlgo kv_quant_scheme)
     : num_heads_(num_heads),
       head_size_(head_size),
       scale_(scale),
       num_kv_heads_(num_kv_heads),
       layer_idx_(layer_idx),
-      head_dim_(head_size) {}
+      head_dim_(head_size),
+      kv_quant_scheme_(kv_quant_scheme) {}
 
 infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &layer,
                                                       const infinilm::runtime::Tensor &query,
@@ -33,7 +37,8 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
                                                       infinilm::runtime::Tensor &kv_cache,
                                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
                                                       infinilm::runtime::Runtime &runtime,
-                                                      bool pre_transpose) const {
+                                                      bool pre_transpose,
+                                                      infinilm::runtime::Tensor kv_scales) const {
     runtime.assertOwnerThread();
     if (!query || !key || !value || !kv_cache) {
         throw std::invalid_argument("Flash Attention requires non-null Q/K/V and KV cache tensors");
@@ -62,6 +67,77 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     const bool is_prefill = seq_len != total_sequence_lengths.value()->shape()[0];
     if (is_prefill && (!input_offsets || !*input_offsets || !cu_seqlens || !*cu_seqlens || input_offsets.value()->ndim() != 1 || cu_seqlens.value()->ndim() != 1 || input_offsets.value()->size(0) < 2 || cu_seqlens.value()->size(0) < 2 || attn_metadata.max_query_length == 0 || attn_metadata.max_sequence_length == 0 || attn_metadata.max_query_length > static_cast<size_t>(std::numeric_limits<int64_t>::max()) || attn_metadata.max_sequence_length > static_cast<size_t>(std::numeric_limits<int64_t>::max()))) {
         throw std::invalid_argument("Flash Attention prefill requires offsets and positive batch maximum lengths");
+    }
+
+    if (kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::INT8_ONLINE) {
+        if (!kv_scales || runtime.device() != kv_scales->device()) {
+            throw std::invalid_argument("Flash Attention INT8_ONLINE requires kv_scales tensor on the worker device");
+        }
+        auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
+        auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+        auto k_scales_layer = kv_scales->narrow({{0, 0, 1}})->squeeze(0);
+        auto v_scales_layer = kv_scales->narrow({{0, 1, 1}})->squeeze(0);
+
+        const auto &paged_mapping = slot_mapping.value();
+        const auto paged_tokens = paged_mapping->size(0);
+        if (paged_tokens > 0) {
+            const auto i8_cache_cfg =
+                infini::ops::ReshapeAndCacheInt8::DefaultConfig(runtime.device().type());
+            for (infinilm::runtime::Size paged_start = 0; paged_start < paged_tokens;) {
+                const auto paged_count = std::min<infinilm::runtime::Size>(32768, paged_tokens - paged_start);
+                auto paged_key = key->narrow({{0, paged_start, paged_count}});
+                auto paged_value = value->narrow({{0, paged_start, paged_count}});
+                auto paged_slots = paged_mapping->narrow({{0, paged_start, paged_count}});
+                infinilm::execution::submit<infini::ops::ReshapeAndCacheInt8>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly, i8_cache_cfg,
+                    paged_key, paged_value, paged_slots,
+                    k_cache_layer, v_cache_layer, k_scales_layer, v_scales_layer);
+                INFINILM_TRACE_OP(PagedCaching, k_cache_layer);
+                paged_start += paged_count;
+            }
+        }
+
+        auto attn_output = infinilm::runtime::Tensor::empty(
+            runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
+        if (is_prefill) {
+            if (attn_metadata.max_sequence_length > attn_metadata.max_query_length) {
+                throw std::invalid_argument(
+                    "INT8_ONLINE KV cache prefill does not support prefix-cached or chunked history "
+                    "(max_sequence_length > max_query_length); disable prefix caching");
+            }
+            const auto prefill_query = pre_transpose && !query->is_contiguous()
+                                           ? query->contiguous(runtime)
+                                           : query;
+            const auto prefill_key = pre_transpose && !key->is_contiguous()
+                                         ? key->contiguous(runtime)
+                                         : key;
+            const auto prefill_value = pre_transpose && !value->is_contiguous()
+                                           ? value->contiguous(runtime)
+                                           : value;
+            infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Config::Automatic(),
+                prefill_query, prefill_key, prefill_value,
+                input_offsets.value(), input_offsets.value(),
+                std::optional<infinilm::runtime::Tensor>{},
+                std::optional<infinilm::runtime::Tensor>{},
+                static_cast<int64_t>(attn_metadata.max_query_length),
+                static_cast<int64_t>(attn_metadata.max_query_length),
+                0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
+                attn_output, std::optional<infinilm::runtime::Tensor>{},
+                std::optional<infinilm::runtime::Tensor>{});
+            INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
+        } else {
+            const auto decode_cfg =
+                infini::ops::PagedDecodeAttnInt8::DefaultConfig(runtime.device().type());
+            infinilm::execution::submit<infini::ops::PagedDecodeAttnInt8>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly, decode_cfg,
+                query, k_cache_layer, v_cache_layer, k_scales_layer, v_scales_layer,
+                block_tables.value(), total_sequence_lengths.value(),
+                static_cast<double>(scale_), attn_output);
+            INFINILM_TRACE_OP(MhaKVCache, attn_output);
+        }
+        return attn_output->view({1, seq_len, num_heads_ * head_dim_});
     }
 
     // 1. update paged kv cache

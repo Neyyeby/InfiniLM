@@ -88,8 +88,8 @@ public:
 
     QuantConfig get_quant_config() const {
         QuantConfig config(config_json.value("quantization_config", nlohmann::json{}));
-        if (kv_cache_dtype_) {
-            config.set_kv_quant_scheme(*kv_cache_dtype_);
+        if (kv_quant_algo_ != infinilm::quantization::KVQuantAlgo::NONE) {
+            config.set_kv_quant_algo(kv_quant_algo_);
         }
         return config;
     }
@@ -106,10 +106,19 @@ public:
             throw std::invalid_argument("KV quantization requires int8 storage");
         }
         kv_cache_dtype_ = kv_cache_dtype;
+        kv_quant_algo_ = infinilm::quantization::KVQuantAlgo::INT8;
+    }
+    void set_kv_quant_algo(infinilm::quantization::KVQuantAlgo algo) {
+        kv_quant_algo_ = algo;
+        if (algo == infinilm::quantization::KVQuantAlgo::INT8
+            || algo == infinilm::quantization::KVQuantAlgo::INT8_ONLINE) {
+            kv_cache_dtype_ = infinilm::runtime::DataType::kInt8;
+        } else {
+            kv_cache_dtype_ = std::nullopt;
+        }
     }
     infinilm::quantization::KVQuantAlgo get_kv_quant_scheme() const {
-        return kv_cache_dtype_ ? infinilm::quantization::KVQuantAlgo::INT8
-                               : infinilm::quantization::KVQuantAlgo::NONE;
+        return kv_quant_algo_;
     }
     infinilm::runtime::DataType get_kv_cache_dtype() const {
         return kv_cache_dtype_ ? *kv_cache_dtype_ : get_dtype();
@@ -155,6 +164,7 @@ private:
     };
     nlohmann::json config_json;
     std::optional<infinilm::runtime::DataType> kv_cache_dtype_;
+    infinilm::quantization::KVQuantAlgo kv_quant_algo_ = infinilm::quantization::KVQuantAlgo::NONE;
 
     infinilm::layers::RoPE::Algo rope_algo_ = infinilm::layers::RoPE::Algo::GPT_NEOX;
     std::shared_ptr<RopeCache> rope_cache_ = std::make_shared<RopeCache>();

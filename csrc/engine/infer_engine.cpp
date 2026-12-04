@@ -118,7 +118,8 @@ InferEngine::InferEngine(
     std::optional<infinilm::runtime::DataType> kv_cache_dtype,
     bool use_mla,
     const std::string &weight_load_mode,
-    bool pre_transpose)
+    bool pre_transpose,
+    const std::string &kv_cache_quant_mode)
     : communication_group_(distributed_config, device_type),
       attention_backend_(attention_backend),
       weight_load_mode_(weight_load_mode),
@@ -154,9 +155,14 @@ InferEngine::InferEngine(
         distributed_config.moe_ep_size,
         pre_transpose);
 
-    // Only support offline int8 kv cache quantization in this version
-    if (kv_cache_dtype.has_value()) {
-        this->model_config_->set_kv_quant_scheme(kv_cache_dtype.value());
+    if (kv_cache_quant_mode == "int8_online") {
+        this->model_config_->set_kv_quant_algo(infinilm::quantization::KVQuantAlgo::INT8_ONLINE);
+    } else if (kv_cache_quant_mode == "auto" || kv_cache_quant_mode == "none") {
+        if (kv_cache_dtype.has_value()) {
+            this->model_config_->set_kv_quant_scheme(kv_cache_dtype.value());
+        }
+    } else {
+        throw std::invalid_argument("Unsupported kv_cache_quant_mode: " + kv_cache_quant_mode);
     }
     if (model_config_->get<std::string>("model_type") == "videonsa"
         && dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get()) != nullptr) {
@@ -671,6 +677,19 @@ std::vector<std::vector<infinilm::runtime::Tensor>> InferEngine::get_kv_cache() 
     }
 
     return kv_cache_list;
+}
+
+std::vector<std::vector<infinilm::runtime::Tensor>> InferEngine::get_kv_scales() {
+    std::lock_guard<std::mutex> submission_lock(submission_mutex_);
+    std::vector<std::vector<infinilm::runtime::Tensor>> kv_scales_list;
+    if (workers_.empty()) {
+        throw std::runtime_error("InferEngine::get_kv_scales: no workers");
+    }
+    kv_scales_list.reserve(workers_.size());
+    for (auto &worker : workers_) {
+        kv_scales_list.push_back(std::move(worker->get_kv_scales()));
+    }
+    return kv_scales_list;
 }
 
 } // namespace infinilm::engine

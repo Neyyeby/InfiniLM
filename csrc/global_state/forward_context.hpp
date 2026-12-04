@@ -123,6 +123,7 @@ struct ForwardContext {
     MambaMetadata mamba_metadata;
     MultiModalMetadata mm_metadata;
     std::vector<infinilm::runtime::Tensor> kv_cache_vec;
+    std::vector<infinilm::runtime::Tensor> kv_scales_vec;
     std::vector<infinilm::runtime::Tensor> conv_state_vec;
     std::vector<infinilm::runtime::Tensor> ssm_state_vec;
 };

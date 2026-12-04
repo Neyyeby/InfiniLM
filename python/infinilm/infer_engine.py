@@ -255,6 +255,12 @@ class InferEngine(_infinilm.InferEngine):
             distributed_config.moe_ep_size = moe_ep_size
 
         hf_config_str = json.dumps(self.hf_config)
+        kv_quant_mode = "auto"
+        cpp_kv_cache_dtype = None
+        if kv_cache_dtype == "int8_online":
+            kv_quant_mode = "int8_online"
+        elif kv_cache_dtype is not None and kv_cache_dtype != "auto":
+            cpp_kv_cache_dtype = parse_dtype(kv_cache_dtype)._underlying
         super().__init__(
             hf_config_str,
             distributed_config._underlying,
@@ -262,14 +268,11 @@ class InferEngine(_infinilm.InferEngine):
             cache_config,
             enable_graph_compiling,
             attention_backend,
-            (
-                parse_dtype(kv_cache_dtype)._underlying
-                if kv_cache_dtype is not None
-                else None
-            ),
+            cpp_kv_cache_dtype,
             use_mla,
             weight_load_mode,
             pre_transpose,
+            kv_quant_mode,
         )
         self.use_cache = False
 

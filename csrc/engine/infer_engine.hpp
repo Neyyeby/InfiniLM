@@ -37,7 +37,8 @@ public:
         std::optional<infinilm::runtime::DataType> kv_cache_dtype = std::nullopt,
         bool use_mla = false,
         const std::string &weight_load_mode = "async",
-        bool pre_transpose = false);
+        bool pre_transpose = false,
+        const std::string &kv_cache_quant_mode = "auto");
 
     // Load a parameter to all workers (each can extract its shard inside RankWorker)
     void load_param(const std::string &name, const infinilm::runtime::Tensor &param);
@@ -61,6 +62,7 @@ public:
     void reset_cache(const cache::CacheConfig *new_config);
 
     std::vector<std::vector<infinilm::runtime::Tensor>> get_kv_cache();
+    std::vector<std::vector<infinilm::runtime::Tensor>> get_kv_scales();
     // Readonly real VideoNSA raw-pool lifetime; never a tensor pointer.
     std::uint64_t get_nsa_pool_epoch();
 

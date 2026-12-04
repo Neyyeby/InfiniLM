@@ -273,8 +273,8 @@ class BaseConfig:
             "--kv-cache-dtype",
             type=str,
             default=None,
-            choices=["int8"],
-            help="KV cache data type",
+            choices=["auto", "int8", "int8_online"],
+            help="KV cache data type (auto, int8 offline, or int8_online)",
         )
         self.parser.add_argument(
             "--skip-load", action="store_true", help="skip loading model weights"

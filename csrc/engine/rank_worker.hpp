@@ -154,6 +154,7 @@ public:
     std::uint64_t get_nsa_pool_epoch();
 
     std::vector<infinilm::runtime::Tensor> get_kv_cache();
+    std::vector<infinilm::runtime::Tensor> get_kv_scales();
 
     // Compile the model graph if enabled.
     void compile();

@@ -82,7 +82,9 @@ Attention::Attention(infinilm::runtime::Runtime &runtime,
     (void)product(product(q + twice_k, hidden), infinilm::runtime::dsize(dtype));
     (void)product(product(q, hidden), infinilm::runtime::dsize(dtype));
     const auto kv_scheme = model_config->get_kv_quant_scheme();
-    if (kv_scheme != infinilm::quantization::KVQuantAlgo::NONE && kv_scheme != infinilm::quantization::KVQuantAlgo::INT8) {
+    if (kv_scheme != infinilm::quantization::KVQuantAlgo::NONE
+        && kv_scheme != infinilm::quantization::KVQuantAlgo::INT8
+        && kv_scheme != infinilm::quantization::KVQuantAlgo::INT8_ONLINE) {
         throw std::invalid_argument("unsupported kv_quant_scheme");
     }
     auto quantization_method = model_config->get_quantization_method();

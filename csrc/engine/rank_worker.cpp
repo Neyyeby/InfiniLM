@@ -463,6 +463,22 @@ std::vector<infinilm::runtime::Tensor> RankWorker::get_kv_cache() {
     return forward_context_.kv_cache_vec;
 }
 
+std::vector<infinilm::runtime::Tensor> RankWorker::get_kv_scales() {
+    std::unique_lock<std::mutex> lk(mutex_);
+    cv_.wait(lk, [&] { return init_done_ || should_exit_; });
+
+    if (should_exit_) {
+        auto failure = failure_;
+        lk.unlock();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        throw std::runtime_error("RankWorker stopped; cannot get_kv_scales");
+    }
+
+    return forward_context_.kv_scales_vec;
+}
+
 //------------------------------------------------------
 // close -- request shutdown and join thread
 //------------------------------------------------------

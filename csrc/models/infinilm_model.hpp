@@ -118,6 +118,12 @@ protected:
         const cache::CacheConfig *cache_config,
         const std::shared_ptr<infinilm::config::ModelConfig> &text_config,
         const backends::AttentionBackend &attention_backend);
+    std::vector<infinilm::runtime::Tensor> default_allocate_kv_scales_tensors(
+        infinilm::runtime::Runtime &runtime,
+        const engine::distributed::RankInfo &rank,
+        const cache::CacheConfig *cache_config,
+        const std::shared_ptr<infinilm::config::ModelConfig> &text_config,
+        const backends::AttentionBackend &attention_backend);
 
     std::unique_ptr<cache::CacheConfig> cache_config_;
     std::shared_ptr<infinilm::config::ModelConfig> model_config_;

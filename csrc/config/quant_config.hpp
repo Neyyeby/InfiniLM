@@ -32,6 +32,16 @@ public:
         kv_cache_dtype_ = kv_cache_dtype;
     }
 
+    void set_kv_quant_algo(infinilm::quantization::KVQuantAlgo algo) {
+        kv_quant_scheme = algo;
+        if (algo == infinilm::quantization::KVQuantAlgo::INT8
+            || algo == infinilm::quantization::KVQuantAlgo::INT8_ONLINE) {
+            kv_cache_dtype_ = infinilm::runtime::DataType::kInt8;
+        } else {
+            kv_cache_dtype_ = std::nullopt;
+        }
+    }
+
     infinilm::quantization::KVQuantAlgo get_kv_quant_scheme() const {
         return kv_quant_scheme;
     }

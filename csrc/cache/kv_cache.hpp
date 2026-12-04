@@ -79,6 +79,15 @@ infinilm::runtime::Tensor create_layer_kv_cache(
     infinilm::runtime::DataType dtype,
     const PagedKVCacheConfig &config);
 
+infinilm::runtime::Tensor create_layer_kv_scales(
+    infinilm::runtime::Runtime &runtime,
+    const engine::distributed::RankInfo &rank,
+    infinilm::runtime::Size k_dim,
+    infinilm::runtime::Size v_dim,
+    infinilm::runtime::Size num_k_heads,
+    infinilm::runtime::Size num_v_heads,
+    const PagedKVCacheConfig &config);
+
 } // namespace PagedKVCache
 
 } // namespace infinilm::cache

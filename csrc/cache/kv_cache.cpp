@@ -228,6 +228,47 @@ infinilm::runtime::Tensor create_layer_kv_cache(
     // The caller retains its existing completion boundary; no per-layer sync.
     return kv_cache;
 }
+
+infinilm::runtime::Tensor create_layer_kv_scales(
+    infinilm::runtime::Runtime &runtime,
+    const engine::distributed::RankInfo &rank,
+    infinilm::runtime::Size k_dim,
+    infinilm::runtime::Size v_dim,
+    infinilm::runtime::Size num_k_heads,
+    infinilm::runtime::Size num_v_heads,
+    const PagedKVCacheConfig &config) {
+    validate_cache_runtime(runtime, rank);
+    const size_t num_rank_k_heads = rank_kv_heads(k_dim, v_dim, num_k_heads, num_v_heads, static_cast<size_t>(rank.tp_size));
+
+    size_t num_blocks_per_layer = config.num_blocks();
+    size_t block_size = config.block_size();
+
+    // Per-token / per-head FP16 scale layout: [K/V, blocks, block, heads].
+    infinilm::runtime::Shape scale_shape = {
+        2, num_blocks_per_layer, block_size, num_rank_k_heads};
+
+    infinilm::runtime::Tensor kv_scales = infinilm::runtime::Tensor::empty(
+        runtime, scale_shape, infinilm::runtime::DataType::kFloat16);
+    try {
+        if (kv_scales->nbytes() != 0) {
+            if (kv_scales->is_contiguous() && !runtime.isGraphRecording()) {
+                runtime.setDeviceMemoryAsync(kv_scales->data(), 0, kv_scales->nbytes(), runtime.stream());
+            } else {
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+                    kv_scales, 0.0, kv_scales);
+            }
+        }
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) {
+            std::terminate();
+        }
+        throw;
+    }
+    return kv_scales;
+}
 }; // namespace PagedKVCache
 
 } // namespace infinilm::cache

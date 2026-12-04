@@ -81,7 +81,8 @@ inline void bind_infer_engine(py::module &m) {
                           std::optional<infinilm::runtime::DataType> kv_cache_dtype,
                           bool use_mla,
                           const std::string &weight_load_mode,
-                          bool pre_transpose) {
+                          bool pre_transpose,
+                          const std::string &kv_cache_quant_mode) {
                  const auto frozen_dist = dist;
                  py::gil_scoped_release release;
                  return std::make_shared<InferEngine>(
@@ -94,7 +95,8 @@ inline void bind_infer_engine(py::module &m) {
                      kv_cache_dtype,
                      use_mla,
                      weight_load_mode,
-                     pre_transpose);
+                     pre_transpose,
+                     kv_cache_quant_mode);
              }),
              py::arg("config_str"),
              py::arg("distributed_config"),
@@ -105,7 +107,8 @@ inline void bind_infer_engine(py::module &m) {
              py::arg("kv_cache_dtype") = py::none(),
              py::arg("use_mla") = false,
              py::arg("weight_load_mode") = "async",
-             py::arg("pre_transpose") = false)
+             py::arg("pre_transpose") = false,
+             py::arg("kv_cache_quant_mode") = "auto")
         .def("load_param", &InferEngine::load_param,
              py::arg("name"), py::arg("param"),
              py::call_guard<py::gil_scoped_release>(),
@@ -141,6 +144,7 @@ inline void bind_infer_engine(py::module &m) {
                 return self.forward(frozen_input); }, "Run inference on all ranks with arbitrary arguments")
         .def("reset_cache", [](InferEngine &self, std::shared_ptr<cache::CacheConfig> cfg) { self.reset_cache(cfg ? cfg.get() : nullptr); }, py::arg("cache_config") = py::none(), py::call_guard<py::gil_scoped_release>())
         .def("get_kv_cache", &InferEngine::get_kv_cache, py::call_guard<py::gil_scoped_release>(), "Get per-rank kv cache list")
+        .def("get_kv_scales", &InferEngine::get_kv_scales, py::call_guard<py::gil_scoped_release>(), "Get per-rank kv scales list")
         .def("get_nsa_pool_epoch", [](InferEngine &self) {
             py::gil_scoped_release release;
             return self.get_nsa_pool_epoch(); }, "Readonly native VideoNSA raw-pool lifetime stamp")

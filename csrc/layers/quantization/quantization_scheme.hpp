@@ -12,6 +12,7 @@ enum class QuantScheme {
 enum class KVQuantAlgo {
     NONE,
     INT8,
+    INT8_ONLINE,
 };
 
 } // namespace infinilm::quantization

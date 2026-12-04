@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../../global_state/global_state.hpp"
+#include "../../quantization/quantization_scheme.hpp"
 #include "runtime/tensor.hpp"
 #include <tuple>
 
@@ -19,7 +20,8 @@ public:
                        size_t head_size,
                        float scale,
                        size_t num_kv_heads,
-                       size_t layer_idx);
+                       size_t layer_idx,
+                       infinilm::quantization::KVQuantAlgo kv_quant_scheme = infinilm::quantization::KVQuantAlgo::NONE);
 
     /**
      * @brief Forward pass with PagedAttention.
@@ -38,7 +40,8 @@ public:
                                       const infinilm::runtime::Tensor &value,
                                       infinilm::runtime::Tensor &kv_cache,
                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
-                                      infinilm::runtime::Runtime &runtime) const;
+                                      infinilm::runtime::Runtime &runtime,
+                                      infinilm::runtime::Tensor kv_scales = {}) const;
 
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> do_kv_cache_update(const AttentionLayer &layer,
                                                                                         const infinilm::runtime::Tensor key,
@@ -54,5 +57,6 @@ private:
     size_t num_kv_heads_;
     size_t layer_idx_;
     size_t head_dim_; // Note: head_dim equals to head_size
+    infinilm::quantization::KVQuantAlgo kv_quant_scheme_;
 };
 } // namespace infinilm::layers::attention::backends

@@ -31,6 +31,7 @@ void InfinilmModel::reset_default_cache(
     if (cache_config == nullptr) {
         cache_config_.reset();
         forward_context.kv_cache_vec.clear();
+        forward_context.kv_scales_vec.clear();
         return;
     }
     auto &runtime = forward_context.require_runtime();
@@ -38,7 +39,12 @@ void InfinilmModel::reset_default_cache(
     cache_config_ = cache_config->unique_copy();
     auto &kv_cache_vec = forward_context.kv_cache_vec;
     kv_cache_vec.clear();
+    forward_context.kv_scales_vec.clear();
     kv_cache_vec = std::move(default_allocate_kv_cache_tensors(runtime, rank, cache_config, model_config_, attention_backend));
+    if (model_config_ && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::INT8_ONLINE) {
+        forward_context.kv_scales_vec = std::move(
+            default_allocate_kv_scales_tensors(runtime, rank, cache_config, model_config_, attention_backend));
+    }
 }
 
 std::vector<infinilm::runtime::Tensor> InfinilmModel::default_allocate_kv_cache_tensors(
@@ -127,6 +133,59 @@ std::vector<infinilm::runtime::Tensor> InfinilmModel::default_allocate_kv_cache_
         throw;
     }
     return kv_cache_vec;
+}
+
+std::vector<infinilm::runtime::Tensor> InfinilmModel::default_allocate_kv_scales_tensors(
+    infinilm::runtime::Runtime &runtime,
+    const engine::distributed::RankInfo &rank,
+    const cache::CacheConfig *cache_config,
+    const std::shared_ptr<infinilm::config::ModelConfig> &text_config,
+    const backends::AttentionBackend &attention_backend) {
+    if (nullptr == cache_config) {
+        return {};
+    }
+    cache::validate_backend_cache_config(cache_config, attention_backend);
+    cache::validate_cache_runtime(runtime, rank);
+    if (nullptr == text_config) {
+        throw std::runtime_error("infinilm::InfinilmModel::default_allocate_kv_scales_tensors: text_config is null");
+    }
+    if (attention_backend != backends::AttentionBackend::FLASH_ATTN
+        && attention_backend != backends::AttentionBackend::PAGED_ATTN) {
+        throw std::invalid_argument("INT8_ONLINE KV scales allocation requires FLASH_ATTN or PAGED_ATTN backend");
+    }
+    auto paged_kv_cache_config = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config);
+    if (nullptr == paged_kv_cache_config) {
+        throw std::runtime_error(
+            "infinilm::InfinilmModel::default_allocate_kv_scales_tensors: invalid paged kv cache config type");
+    }
+    size_t head_dim = text_config->get<size_t>("head_dim");
+    size_t num_key_value_heads = text_config->get<size_t>("num_key_value_heads");
+    const size_t num_hidden_layers = text_config->get<size_t>("num_hidden_layers");
+    const parallel::Topology topology(static_cast<size_t>(rank.tp_size), rank.pp_size, rank.pp_stage);
+    const auto [local_layer_begin, local_layer_end] = topology.layer_range(num_hidden_layers);
+
+    std::vector<infinilm::runtime::Tensor> kv_scales_vec(num_hidden_layers);
+    try {
+        for (size_t layer_idx = local_layer_begin; layer_idx < local_layer_end; ++layer_idx) {
+            kv_scales_vec[layer_idx] = cache::PagedKVCache::create_layer_kv_scales(
+                runtime,
+                rank,
+                head_dim,
+                head_dim,
+                num_key_value_heads,
+                num_key_value_heads,
+                *paged_kv_cache_config);
+        }
+        runtime.syncStream();
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) {
+            std::terminate();
+        }
+        throw;
+    }
+    return kv_scales_vec;
 }
 
 namespace {

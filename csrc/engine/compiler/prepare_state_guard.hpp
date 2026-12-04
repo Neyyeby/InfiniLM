@@ -80,11 +80,23 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
         throw std::invalid_argument("paged prepare requires at least one KV cache");
     }
     std::vector<infinilm::runtime::Tensor> views;
-    views.reserve(active_layers);
+    views.reserve(active_layers + context.kv_scales_vec.size());
     for (const auto &cache : context.kv_cache_vec) {
         if (cache) {
             views.push_back(cache->narrow({{1, 0, prepare_blocks}, {2, 0, token_count}}));
         }
+    }
+    for (const auto &scales : context.kv_scales_vec) {
+        if (!scales) {
+            continue;
+        }
+        if (scales->device() != runtime.device() || !scales->is_contiguous()
+            || scales->ndim() != 4 || scales->size(0) != 2
+            || scales->size(1) != num_blocks || scales->size(2) != block_size
+            || scales->size(3) == 0) {
+            throw std::invalid_argument("paged prepare requires ordinary contiguous KV scale caches");
+        }
+        views.push_back(scales->narrow({{1, 0, prepare_blocks}, {2, 0, token_count}}));
     }
     return views;
 }

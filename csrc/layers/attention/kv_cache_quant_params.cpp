@@ -18,6 +18,7 @@ void init_kv_cache_quant_params(infinilm::runtime::Runtime &runtime,
     }
     switch (kv_quant_scheme) {
     case infinilm::quantization::KVQuantAlgo::NONE:
+    case infinilm::quantization::KVQuantAlgo::INT8_ONLINE:
         return;
     case infinilm::quantization::KVQuantAlgo::INT8:
         try {

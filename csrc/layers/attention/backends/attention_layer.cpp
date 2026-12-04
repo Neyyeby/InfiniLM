@@ -30,19 +30,24 @@ AttentionLayer::AttentionLayer(size_t num_heads,
     }
     switch (attn_backend) {
     case ::infinilm::backends::AttentionBackend::STATIC_ATTN:
+        if (kv_quant_scheme == infinilm::quantization::KVQuantAlgo::INT8_ONLINE) {
+            throw std::invalid_argument("Static Attention does not support INT8_ONLINE KV cache; enable paged or flash attention");
+        }
         attn_backend_impl_ = std::make_shared<backends::StaticAttentionImpl>(num_heads, head_size, scale, num_kv_heads, layer_idx, kv_quant_scheme);
         break;
     case ::infinilm::backends::AttentionBackend::PAGED_ATTN:
-        if (kv_quant_scheme != infinilm::quantization::KVQuantAlgo::NONE) {
-            throw std::invalid_argument("Paged Attention has no quantized-cache conversion path");
+        if (kv_quant_scheme != infinilm::quantization::KVQuantAlgo::NONE
+            && kv_quant_scheme != infinilm::quantization::KVQuantAlgo::INT8_ONLINE) {
+            throw std::invalid_argument("Paged Attention only supports NONE or INT8_ONLINE KV cache");
         }
-        attn_backend_impl_ = std::make_shared<backends::PagedAttentionImpl>(num_heads, head_size, scale, num_kv_heads, layer_idx);
+        attn_backend_impl_ = std::make_shared<backends::PagedAttentionImpl>(num_heads, head_size, scale, num_kv_heads, layer_idx, kv_quant_scheme);
         break;
     case ::infinilm::backends::AttentionBackend::FLASH_ATTN:
-        if (kv_quant_scheme != infinilm::quantization::KVQuantAlgo::NONE) {
-            throw std::invalid_argument("Flash Attention has no quantized-cache conversion path");
+        if (kv_quant_scheme != infinilm::quantization::KVQuantAlgo::NONE
+            && kv_quant_scheme != infinilm::quantization::KVQuantAlgo::INT8_ONLINE) {
+            throw std::invalid_argument("Flash Attention only supports NONE or INT8_ONLINE KV cache");
         }
-        attn_backend_impl_ = std::make_shared<backends::FlashAttentionImpl>(num_heads, head_size, scale, num_kv_heads, layer_idx);
+        attn_backend_impl_ = std::make_shared<backends::FlashAttentionImpl>(num_heads, head_size, scale, num_kv_heads, layer_idx, kv_quant_scheme);
         break;
     default:
         throw std::runtime_error("infinilm::layers::attention::AttentionLayer: unsupported attention backend");
@@ -62,6 +67,10 @@ infinilm::runtime::Tensor AttentionLayer::forward(
     }
     auto &attn_metadata = forward_context.attn_metadata;
     auto &kv_cache = forward_context.kv_cache_vec[layer_idx_];
+    infinilm::runtime::Tensor kv_scales;
+    if (layer_idx_ < forward_context.kv_scales_vec.size()) {
+        kv_scales = forward_context.kv_scales_vec[layer_idx_];
+    }
     auto &runtime = *forward_context.runtime;
 
     if (const auto *flash_impl =
@@ -69,7 +78,15 @@ infinilm::runtime::Tensor AttentionLayer::forward(
                 &attn_backend_impl_)) {
         return (*flash_impl)->forward(*this, query, key, value, kv_cache,
                                       attn_metadata, runtime,
-                                      forward_context.pre_transpose);
+                                      forward_context.pre_transpose,
+                                      kv_scales);
+    }
+
+    if (const auto *paged_impl =
+            std::get_if<std::shared_ptr<backends::PagedAttentionImpl>>(
+                &attn_backend_impl_)) {
+        return (*paged_impl)->forward(*this, query, key, value, kv_cache,
+                                      attn_metadata, runtime, kv_scales);
     }
 
     return std::visit(

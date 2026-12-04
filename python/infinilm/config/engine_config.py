@@ -62,6 +62,7 @@ class EngineConfig:
     top_k: int = 1
     enable_graph: bool = False
     attn_backend: str = "default"
+    kv_cache_dtype: Optional[str] = None
     use_mla: bool = False
     pre_transpose: bool = False
     weight_load_mode: str = "async"
@@ -104,3 +105,25 @@ class EngineConfig:
             self.chunked_prefill_size < 0
         ):
             raise ValueError("chunked_prefill_size must be a non-negative integer")
+        if self.kv_cache_dtype not in {None, "auto", "int8", "int8_online"}:
+            raise ValueError(
+                f"Unsupported kv_cache_dtype: {self.kv_cache_dtype!r} "
+                "(expected None, 'auto', 'int8', or 'int8_online')"
+            )
+        if self.kv_cache_dtype == "int8_online":
+            if self.cache_type != "paged":
+                raise ValueError(
+                    "kv_cache_dtype='int8_online' requires cache_type='paged'"
+                )
+            if self.enable_prefix_caching:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Disabling prefix caching automatically for kv_cache_dtype='int8_online' "
+                    "(MVP prefill computes unpaged BF16/FP16 attention)."
+                )
+                self.enable_prefix_caching = False
+            if self.chunked_prefill_size > 0:
+                raise ValueError(
+                    "kv_cache_dtype='int8_online' does not support chunked_prefill_size > 0 yet"
+                )
